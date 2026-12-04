@@ -6,6 +6,35 @@
 #include <sstream>
 #include "endian.h"
 
+// In RFQ v2 the header selects the coordinate layout for every chunk.
+static FastqMeta nameForHeader(const string& name, RfqHeader* header) {
+    if (header->hasLane()) {
+        FastqMeta meta = FastqMeta::parse(name);
+        if (!meta.hasLaneTileXY)
+            error_exit("Read name cannot be represented by this RFQ coordinate header");
+        return meta;
+    }
+
+    // Each of the two text fields has a one-byte length.
+    if (name.size() > 510)
+        error_exit("Read name exceeds the 510-byte literal name limit in RFQ v2");
+    FastqMeta meta;
+    meta.namePart1 = name.substr(0, 255);
+    if (name.size() > 255)
+        meta.namePart2 = name.substr(255);
+    return meta;
+}
+
+// Check the same suffix substitution that the decoder makes for read 2.
+static bool matchesMateSuffix(string left, const string& right, size_t pos, char replacement) {
+    if (replacement != '\0') {
+        if (pos >= left.size())
+            return false;
+        left[pos] = replacement;
+    }
+    return left == right;
+}
+
 RfqCodec::RfqCodec(){
     mHeader = NULL;
 }
@@ -40,8 +69,8 @@ RfqHeader* RfqCodec::makeHeader(vector<Read*>& reads) {
         header->mFlags |= BIT_HAS_TILE;
         header->mFlags |= BIT_HAS_X;
         header->mFlags |= BIT_HAS_Y;
-        header->mFlags |= BIT_HAS_NAME2;
     }
+    header->mFlags |= BIT_HAS_NAME2;
 
     header->makeQualityTable(reads, hasLaneTileXY);
 
@@ -90,27 +119,18 @@ RfqHeader* RfqCodec::makeHeader(vector<ReadPair*>& pairs) {
             supportInterleaved = false;
         else if(supportInterleaved){
             if(i == 0) {
-                if(meta1.namePart2.length() != meta2.namePart2.length())
-                    supportInterleaved = false;
-
-                for(int p=0; p<meta1.namePart2.length(); p++) {
-                    if(meta1.namePart2[p] != meta2.namePart2[p]) {
-                        name2DiffPos = p;
-                        name2DiffChar = meta2.namePart2[p];
-                        break;
+                if (meta1.namePart2.size() == meta2.namePart2.size()) {
+                    for (size_t p = 0; p < meta1.namePart2.size(); ++p) {
+                        if (meta1.namePart2[p] != meta2.namePart2[p]) {
+                            name2DiffPos = p;
+                            name2DiffChar = meta2.namePart2[p];
+                            break;
+                        }
                     }
                 }
             }
-
-            if(meta1.namePart2.length() < name2DiffPos)
-                supportInterleaved = false;
-            else {
-                // there is one, and just one different char
-                if(name2DiffChar != '\0')
-                    meta1.namePart2[name2DiffPos] = name2DiffChar;
-                if(meta1.namePart2 !=  meta2.namePart2)
-                    supportInterleaved = false;
-            }
+            supportInterleaved = matchesMateSuffix(meta1.namePart2, meta2.namePart2,
+                                                   name2DiffPos, name2DiffChar);
         }
     }
 
@@ -128,8 +148,8 @@ RfqHeader* RfqCodec::makeHeader(vector<ReadPair*>& pairs) {
         header->mFlags |= BIT_HAS_TILE;
         header->mFlags |= BIT_HAS_X;
         header->mFlags |= BIT_HAS_Y;
-        header->mFlags |= BIT_HAS_NAME2;
     }
+    header->mFlags |= BIT_HAS_NAME2;
 
     header->mFlags |= BIT_PAIRED_END;
 
@@ -177,9 +197,10 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     bool tileSame = true;
     bool name1Same = true;
     bool name2Same = true;
+    bool read1SuffixSame = true;
 
     Read* r0 = reads[0];
-    FastqMeta meta0 = FastqMeta::parse(r0->mName);
+    FastqMeta meta0 = nameForHeader(r0->mName, mHeader);
 
     int readLen0 = r0->length();
     int name1Len0 = meta0.namePart1.length();
@@ -210,7 +231,7 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     // tile, X and Y information are only stored once in odd read1
     // name2 are only stored once in read1, and name2 can be got by transfering read1 to read2 by replace 1 with 2 
     bool canBePeInterleaved = isPE && mHeader->supportInterleaved();
-    bool encodeOverlap = canBePeInterleaved && (mHeader->mFlags & BIT_ENCODE_PE_BY_OVERLAP);
+
 
     string lastName2;
     uint32 lastX;
@@ -220,7 +241,7 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     for(int i=0; i<reads.size(); i++) {
         Read* r = reads[i];
         int rlen = r->length();
-        FastqMeta meta = FastqMeta::parse(r->mName);
+        FastqMeta meta = nameForHeader(r->mName, mHeader);
 
         readLenSame &= readLen0 == rlen;
         name1LenSame &= name1Len0 == meta.namePart1.length();
@@ -230,22 +251,14 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
         laneSame  &= lane0 == meta.lane;
         tileSame  &= tile0 == meta.tile;
         name1Same  &= name10 == meta.namePart1;
-        if(!canBePeInterleaved)
-            name2Same  &= name20 == meta.namePart2;
-        else {
-            // read2, check its consistent with read1
-            if(i%2 == 1) {
-                string replacedName2 = lastName2;
-                // !='\0' means it has only one difference
-                if(mHeader->mName2DiffChar != '\0')
-                    replacedName2[mHeader->mName2DiffPos] = mHeader->mName2DiffChar;
-                if(replacedName2 != meta.namePart2) {
-                    canBePeInterleaved = false;
-                    name2Same  &= name20 == meta.namePart2;
-                }
-            } else {
+        name2Same &= name20 == meta.namePart2;
+        if (canBePeInterleaved) {
+            if (i % 2 == 0) {
                 lastName2 = meta.namePart2;
-                name2Same  &= name20 == meta.namePart2;
+                read1SuffixSame &= name20 == meta.namePart2;
+            } else {
+                canBePeInterleaved = matchesMateSuffix(lastName2, meta.namePart2,
+                    mHeader->mName2DiffPos, mHeader->mName2DiffChar);
             }
         }
 
@@ -276,7 +289,9 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     }
 
 
+    bool encodeOverlap = canBePeInterleaved && (mHeader->mFlags & BIT_ENCODE_PE_BY_OVERLAP);
     if(canBePeInterleaved) {
+        name2Same = read1SuffixSame;
         for(int p=0; p<s/2; p++) {
             // only keep read1
             laneBuf[p] = laneBuf[p*2];
@@ -343,7 +358,7 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
         }
 
         if(!name1Same || !name2Same) {
-            FastqMeta meta = FastqMeta::parse(r->mName);
+            FastqMeta meta = nameForHeader(r->mName, mHeader);
             if(!name1Same) {
                 int name1len = meta.namePart1.length();
                 memcpy(name1Buf + name1Copied, meta.namePart1.c_str(), name1len);

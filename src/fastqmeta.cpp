@@ -1,5 +1,6 @@
 #include "fastqmeta.h"
 #include <iostream>
+#include <limits>
 
 FastqMeta::FastqMeta(){
     lane = 0;
@@ -16,67 +17,66 @@ void FastqMeta::print() {
         cerr << namePart1;
 }
 
-//illumina sequence name line format
-//@<instrument>:<run number>:<flowcell ID>:<lane>:<tile_no>:<x-pos>:<y-pos> <read>:<is filtered>:<control number>:<index sequence>
+// RFQ writes each coordinate back as an unsigned decimal without padding.
+static bool readCoordinate(const string& name, size_t& pos, uint32 limit, uint32& value) {
+    const size_t start = pos;
+    value = 0;
+    while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+        uint32 digit = name[pos] - '0';
+        if (value > (limit - digit) / 10)
+            return false;
+        value = value * 10 + digit;
+        ++pos;
+    }
+    return pos > start && (name[start] != '0' || pos - start == 1);
+}
 
-FastqMeta FastqMeta::parse(string str) {
-    int colon = 0;
-    int lastColonPos = 0;
-    int coordsStartAt = 0;
-    int coordsEndAt = 0;
-    uint8 lane = 0;
-    uint16 tile = 0;
-    uint32 x = 0;
-    uint32 y = 0;
-
-    for(int i=0; i<str.length(); i++) {
-        char c = str[i];
-        if(c == ':') {
-            colon++;
-        }
-        if(c == ':' || c==' ') {
-            if(colon >= 4 && colon<=7) {
-                string item = str.substr(lastColonPos+1, i-lastColonPos-1);
-                int val = atoi(item.c_str());
-                switch(colon) {
-                    case 4: 
-                        lane = val;
-                        coordsStartAt = lastColonPos + 1;
-                        break;
-                    case 5: tile = val; break;
-                    case 6: 
-                        if(c == ':')
-                            x = val;
-                        break;
-                    case 7: y = val; break;
-                    default: break;
-                }
-                if(c==' ' && colon == 6)
-                    y = val;
-            }
-        }
-        if(c == ':') {
-            lastColonPos = i;
-        }
-        if(c == ' ' || (c == ':' && colon==7)) {
-            coordsEndAt = i;
-            break;
-        }
+static bool parseCoordinates(const string& name, FastqMeta& meta) {
+    // <instrument>:<run>:<flowcell>:<lane>:<tile>:<x>:<y><suffix>
+    size_t pos = 0;
+    for (int i = 0; i < 3; ++i) {
+        pos = name.find_first_of(": ", pos);
+        if (pos == string::npos || name[pos] != ':')
+            return false;
+        ++pos;
     }
 
-    FastqMeta ret;
-    if(coordsStartAt>0 && coordsEndAt>0) {
-        ret.lane = lane;
-        ret.tile = tile;
-        ret.x = x;
-        ret.y = y;
-        ret.hasLaneTileXY = true;
-        ret.namePart1 = str.substr(0, coordsStartAt - 1);
-        ret.namePart2 = str.substr(coordsEndAt, str.length() - coordsEndAt);
-    } else {
-        ret.namePart1 = str;
+    const size_t prefixEnd = pos - 1;
+    // The RFQ coordinate codec stores absolute X and Y in at most 21 bits.
+    const uint32 maxXY = (1U << 21) - 1;
+    const uint32 limits[] = {numeric_limits<uint8>::max(), numeric_limits<uint16>::max(),
+                             maxXY, maxXY};
+    uint32 values[4];
+    for (int i = 0; i < 4; ++i) {
+        if (!readCoordinate(name, pos, limits[i], values[i]))
+            return false;
+        if (i < 3) {
+            if (pos == name.size() || name[pos] != ':')
+                return false;
+            ++pos;
+        }
     }
-    return ret;
+    if (pos != name.size() && name[pos] != ' ' && name[pos] != ':')
+        return false;
+
+    if (prefixEnd > numeric_limits<uint8>::max() || name.size() - pos > numeric_limits<uint8>::max())
+        return false;
+
+    meta.namePart1 = name.substr(0, prefixEnd);
+    meta.lane = static_cast<uint8>(values[0]);
+    meta.tile = static_cast<uint16>(values[1]);
+    meta.x = values[2];
+    meta.y = values[3];
+    meta.namePart2 = name.substr(pos);
+    meta.hasLaneTileXY = true;
+    return true;
+}
+
+FastqMeta FastqMeta::parse(string name) {
+    FastqMeta meta;
+    if (!parseCoordinates(name, meta))
+        meta.namePart1 = name;
+    return meta;
 }
 
 bool FastqMeta::test() {
@@ -105,6 +105,30 @@ bool FastqMeta::test() {
     if(meta.namePart2 != " 1:N:0:TAAGTGGC") {
         cerr << "namePart2 is wrong:" << meta.namePart2 << endl;
         return false;
+    }
+    const string prefix = "@example:1:FC";
+    for (const char* suffix : {"", " 1:N:0:ACGT", ":UMI:42"}) {
+        const string name = prefix + ":255:65535:2097151:0" + suffix;
+        const FastqMeta parsed = parse(name);
+        if (!parsed.hasLaneTileXY || parsed.namePart1 != prefix || parsed.namePart2 != suffix ||
+                parsed.lane != 255 || parsed.tile != 65535 || parsed.x != 2097151 || parsed.y != 0)
+            return false;
+    }
+    for (const char* coords : {":L04:R001C005:0000:0073", ":1:12A:0:3", ":1:2:00:3",
+                               ":1:2:3:+4", ":1:2:3:-4", ":1:2::4", ":1:2:3:4x",
+                               ":256:2:3:4", ":1:65536:3:4", ":1:2:2097152:4",
+                               ":1:2:3:999999999999999999999"}) {
+        const string name = prefix + coords + " 2:N:0:ACGT";
+        const FastqMeta parsed = parse(name);
+        if (parsed.hasLaneTileXY || parsed.namePart1 != name || !parsed.namePart2.empty())
+            return false;
+    }
+    for (size_t length : {255, 256}) {
+        const string longPrefix = string(length - 4, 'X') + ":1:F";
+        const string longSuffix = " " + string(length - 1, 'U');
+        if (parse(longPrefix + ":1:2:3:4").hasLaneTileXY != (length == 255) ||
+                parse(prefix + ":1:2:3:4" + longSuffix).hasLaneTileXY != (length == 255))
+            return false;
     }
     return true;
 }

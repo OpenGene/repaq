@@ -1,8 +1,10 @@
 #include "repaq.h"
 #include "fastqreader.h"
+#include "fastqmeta.h"
 #include "util.h"
 #include "writer.h"
 #include <stdio.h>
+#include <sys/stat.h>
 #include <sstream>
 
 Repaq::Repaq(Options* opt){
@@ -527,6 +529,45 @@ bool Repaq::completeCheckAndOutput(RfqChunk* chunk, RfqCodec& codec4check, RfqHe
     return identical;
 }
 
+static bool canRescanFastq(const string& path) {
+    struct stat info;
+    return path != "/dev/stdin" && path.compare(0, 8, "/dev/fd/") != 0 &&
+           path.compare(0, 14, "/proc/self/fd/") != 0 &&
+           stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+}
+
+static bool allNamesHaveCoordinates(const string& path) {
+    FastqReader reader(path);
+    while (Read* read = reader.read()) {
+        bool hasCoordinates = FastqMeta::parse(read->mName).hasLaneTileXY;
+        delete read;
+        if (!hasCoordinates)
+            return false;
+    }
+    return true;
+}
+
+// RFQ v2 chooses one name layout for the entire file. makeHeader has already
+// checked the buffered reads. For larger files, verify the layout before it is
+// written. Streams cannot be read twice, so store their read names literally.
+static void selectNameLayout(RfqHeader* header, const Options& options) {
+    if (!header->hasLane())
+        return;
+    const bool hasMateFile = !options.interleavedInput && !options.in2.empty();
+    if (!options.inputFromSTDIN && canRescanFastq(options.in1) &&
+            (!hasMateFile || canRescanFastq(options.in2))) {
+        if (allNamesHaveCoordinates(options.in1) &&
+                (!hasMateFile || allNamesHaveCoordinates(options.in2)))
+            return;
+    }
+
+    header->mFlags &= ~(BIT_HAS_LANE | BIT_HAS_TILE | BIT_HAS_X | BIT_HAS_Y | BIT_ENCODE_PE_BY_OVERLAP);
+    header->mFlags |= BIT_HAS_NAME2;
+    header->mSupportInterleaved = false;
+    header->mName2DiffPos = 0;
+    header->mName2DiffChar = 0;
+}
+
 void Repaq::compress(){
     RfqCodec codec;
     FastqReader reader(mOptions->in1);
@@ -553,6 +594,7 @@ void Repaq::compress(){
         if(totalBses >= mOptions->chunkSize) {
             if(header == NULL) {
                 header = codec.makeHeader(reads);
+                selectNameLayout(header, *mOptions);
                 header->write(ossHeader);
                 out<<ossHeader.str();
                 // for double check
@@ -663,6 +705,7 @@ void Repaq::compressPE(){
         if(totalBses >= mOptions->chunkSize) {
             if(header == NULL) {
                 header = codec.makeHeader(reads);
+                selectNameLayout(header, *mOptions);
                 header->write(ossHeader);
                 out<<ossHeader.str();
                 // for double check
