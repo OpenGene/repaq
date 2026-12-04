@@ -126,10 +126,10 @@ fastp -i R1.fq -I R2.fq --stdout | repaq -c --interleaved_in --stdin -o out.rfq.
 repaq was initially designed for compressing Illumina data, but it also works with data from other platforms, like BGI-Seq. To work with repaq, the FASTQ format should meet following condidtions:
 * only has bases A/T/C/G/N.
 * each FASTQ record has, and only has four lines (name, sequence, strand, quality).
-* the name and strand line cannot be longer than 255 bytes.
+* a literal read name can be up to 510 bytes. The strand line can be up to 255 bytes.
 * the number of different quality characters cannot be more than 127.
 
-`repaq` works best for Illumina data directly output by `bcl2fastq`.
+`repaq` works best for Illumina data directly output by `bcl2fastq`. RFQ v2 stores numeric read coordinates compactly when their decimal representation reproduces the original text exactly. Names with fields such as `L04:R001C005:0000:0073` are stored literally. If the first chunk of a large regular file qualifies for numeric encoding, repaq scans the input names before writing the archive header. Multi-chunk streams from standard input use literal names.
 
 # all options
 ```shell

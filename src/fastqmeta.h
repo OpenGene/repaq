@@ -13,7 +13,7 @@ using namespace std;
 * @A00250:26:H3YTWDSXX:1:1101:16776:17989 1:N:0:ACTGTTCC
 * can be divided into 
 * <QNAME> = <NAME1>:<LANE>:<TILE>:<X>:<Y><NAME2>
-* <NAME1> = @A00250:26:H3YTWDSXX:
+* <NAME1> = @A00250:26:H3YTWDSXX
 * <NAME2> =  1:N:0:ACTGTTCC
 */
 
@@ -21,7 +21,7 @@ class FastqMeta{
 public:
     FastqMeta();
     void print();
-    static FastqMeta parse(string str);
+    static FastqMeta parse(string name);
     static bool test();
 
 public:
