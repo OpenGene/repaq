@@ -126,10 +126,38 @@ fastp -i R1.fq -I R2.fq --stdout | repaq -c --interleaved_in --stdin -o out.rfq.
 repaq was initially designed for compressing Illumina data, but it also works with data from other platforms, like BGI-Seq. To work with repaq, the FASTQ format should meet following condidtions:
 * only has bases A/T/C/G/N.
 * each FASTQ record has, and only has four lines (name, sequence, strand, quality).
-* the name and strand line cannot be longer than 255 bytes.
+* a literal read name can be up to 510 bytes. The strand line can be up to 255 bytes.
 * the number of different quality characters cannot be more than 127.
 
-`repaq` works best for Illumina data directly output by `bcl2fastq`.
+Repaq selects a read-name layout automatically from the names in the FASTQ.
+Use the usual `repaq -c`, `repaq -d` and `repaq -p` commands for plain RFQ
+and XZ-compressed RFQ. The decoder reads the layout from the archive.
+
+| Read-name layout | Example coordinate fields | Archive metadata |
+| --- | --- | --- |
+| Illumina decimal coordinates | `1:1101:16776:17989` | RFQ v2 coordinate flags |
+| AE01 fixed-width coordinates | `L04:R001C005:0000:0073` | RFQ v3, template ID 1 |
+| MGI compact coordinates | `L1C002R00300000042/1` | RFQ v3, template ID 2 |
+| Other or mixed layouts | Names retained as text | RFQ v2 literal fields |
+
+For regular files, repaq checks that all buffered names in both mates match
+the candidate layout. If the input spans multiple chunks, it verifies the
+candidate against the files before writing the archive header. Files with a
+late mismatch use literal names throughout. Multi-chunk input from stdin or
+a pipe also uses literal names. A fully buffered single chunk can be classified
+directly.
+
+The RFQ v3 header adds a one-byte template ID immediately after the algorithm
+version, inside the XZ stream when present. All records in the archive use that
+template. AE01 stores the two-digit lane, three-digit row and column, and
+four-digit X and Y coordinates. The packed row times 1000 plus column must fit
+in 16 bits. The MGI template stores one lane digit, three column digits, three
+row digits and eight cluster digits followed by `/1` or `/2`. Both templates
+preserve leading zeros and the surrounding name text. Numbers outside the
+supported widths or ranges use the literal layout.
+
+This decoder reads v2 archives and v3 templates 1 and 2. Stock v0.5.1 reads
+v2 archives and rejects v3. An unrecognized template ID stops decoding.
 
 # all options
 ```shell

@@ -1,12 +1,41 @@
 #include "rfqcodec.h"
 #include <time.h>
 #include "util.h"
-#include "fastqmeta.h"
+#include "mginame.h"
 #include <memory.h>
 #include <sstream>
 #include "endian.h"
 
-RfqCodec::RfqCodec(){
+// The RFQ header selects the coordinate layout for every chunk.
+static FastqMeta nameForHeader(const string& name, RfqHeader* header) {
+    if (header->nameLayout() != NameLayout::Literal) {
+        FastqMeta meta;
+        if (!parseNameLayout(header->nameLayout(), name, meta))
+            error_exit("Read name does not match the template recorded in the RFQ header");
+        return meta;
+    }
+
+    // Each of the two text fields has a one-byte length.
+    if (name.size() > 510)
+        error_exit("Read name exceeds the 510-byte literal name limit in RFQ v2");
+    FastqMeta meta;
+    meta.namePart1 = name.substr(0, 255);
+    if (name.size() > 255)
+        meta.namePart2 = name.substr(255);
+    return meta;
+}
+
+// Check the same suffix substitution that the decoder makes for read 2.
+static bool matchesMateSuffix(string left, const string& right, size_t pos, char replacement) {
+    if (replacement != '\0') {
+        if (pos >= left.size())
+            return false;
+        left[pos] = replacement;
+    }
+    return left == right;
+}
+
+RfqCodec::RfqCodec() {
     mHeader = NULL;
 }
 
@@ -22,28 +51,23 @@ RfqHeader* RfqCodec::makeHeader(vector<Read*>& reads) {
         return NULL;
 
     RfqHeader* header = new RfqHeader();
-    bool hasLaneTileXY = true;
+    NameLayout layout = detectNameLayout(reads.front()->mName);
     int maxReadLen = 0;
 
     string qualStr;
 
     for(int i=0; i<reads.size(); i++) {
         Read* r = reads[i];
-        FastqMeta meta = FastqMeta::parse(r->mName);
-        hasLaneTileXY &= meta.hasLaneTileXY;
+        FastqMeta meta;
+        if (layout != NameLayout::Literal && !parseNameLayout(layout, r->mName, meta))
+            layout = NameLayout::Literal;
         maxReadLen = max(maxReadLen, r->length());
         qualStr += r->mQuality;
     }
 
-    if(hasLaneTileXY) {
-        header->mFlags |= BIT_HAS_LANE;
-        header->mFlags |= BIT_HAS_TILE;
-        header->mFlags |= BIT_HAS_X;
-        header->mFlags |= BIT_HAS_Y;
-        header->mFlags |= BIT_HAS_NAME2;
-    }
+    header->setNameLayout(layout);
 
-    header->makeQualityTable(reads, hasLaneTileXY);
+    header->makeQualityTable(reads, layout != NameLayout::Literal);
 
     if(maxReadLen>65535)
         header->mReadLengthBytes = 4;
@@ -63,7 +87,7 @@ RfqHeader* RfqCodec::makeHeader(vector<ReadPair*>& pairs) {
     vector<Read*> allReads;
 
     RfqHeader* header = new RfqHeader();
-    bool hasLaneTileXY = true;
+    NameLayout layout = detectNameLayout(pairs.front()->mLeft->mName);
     int maxReadLen = 0;
 
     bool supportInterleaved = true;
@@ -79,38 +103,29 @@ RfqHeader* RfqCodec::makeHeader(vector<ReadPair*>& pairs) {
         allReads.push_back(r2);
         qualStr += r1->mQuality;
         qualStr += r2->mQuality;
-        FastqMeta meta1 = FastqMeta::parse(r1->mName);
-        FastqMeta meta2 = FastqMeta::parse(r2->mName);
-        hasLaneTileXY &= meta1.hasLaneTileXY;
-        hasLaneTileXY &= meta2.hasLaneTileXY;
+        FastqMeta meta1, meta2;
+        if (layout != NameLayout::Literal &&
+                (!parseNameLayout(layout, r1->mName, meta1) || !parseNameLayout(layout, r2->mName, meta2)))
+            layout = NameLayout::Literal;
         maxReadLen = max(maxReadLen, r1->length());
         maxReadLen = max(maxReadLen, r2->length());
 
-        if(!hasLaneTileXY)
+        if(layout == NameLayout::Literal)
             supportInterleaved = false;
         else if(supportInterleaved){
             if(i == 0) {
-                if(meta1.namePart2.length() != meta2.namePart2.length())
-                    supportInterleaved = false;
-
-                for(int p=0; p<meta1.namePart2.length(); p++) {
-                    if(meta1.namePart2[p] != meta2.namePart2[p]) {
-                        name2DiffPos = p;
-                        name2DiffChar = meta2.namePart2[p];
-                        break;
+                if (meta1.namePart2.size() == meta2.namePart2.size()) {
+                    for (size_t p = 0; p < meta1.namePart2.size(); ++p) {
+                        if (meta1.namePart2[p] != meta2.namePart2[p]) {
+                            name2DiffPos = p;
+                            name2DiffChar = meta2.namePart2[p];
+                            break;
+                        }
                     }
                 }
             }
-
-            if(meta1.namePart2.length() < name2DiffPos)
-                supportInterleaved = false;
-            else {
-                // there is one, and just one different char
-                if(name2DiffChar != '\0')
-                    meta1.namePart2[name2DiffPos] = name2DiffChar;
-                if(meta1.namePart2 !=  meta2.namePart2)
-                    supportInterleaved = false;
-            }
+            supportInterleaved = matchesMateSuffix(meta1.namePart2, meta2.namePart2,
+                                                   name2DiffPos, name2DiffChar);
         }
     }
 
@@ -121,15 +136,9 @@ RfqHeader* RfqCodec::makeHeader(vector<ReadPair*>& pairs) {
         header->mFlags |= BIT_ENCODE_PE_BY_OVERLAP;
     }
 
-    header->makeQualityTable(allReads, hasLaneTileXY);
+    header->makeQualityTable(allReads, layout != NameLayout::Literal);
 
-    if(hasLaneTileXY) {
-        header->mFlags |= BIT_HAS_LANE;
-        header->mFlags |= BIT_HAS_TILE;
-        header->mFlags |= BIT_HAS_X;
-        header->mFlags |= BIT_HAS_Y;
-        header->mFlags |= BIT_HAS_NAME2;
-    }
+    header->setNameLayout(layout);
 
     header->mFlags |= BIT_PAIRED_END;
 
@@ -177,9 +186,10 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     bool tileSame = true;
     bool name1Same = true;
     bool name2Same = true;
+    bool read1SuffixSame = true;
 
     Read* r0 = reads[0];
-    FastqMeta meta0 = FastqMeta::parse(r0->mName);
+    FastqMeta meta0 = nameForHeader(r0->mName, mHeader);
 
     int readLen0 = r0->length();
     int name1Len0 = meta0.namePart1.length();
@@ -210,17 +220,26 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     // tile, X and Y information are only stored once in odd read1
     // name2 are only stored once in read1, and name2 can be got by transfering read1 to read2 by replace 1 with 2 
     bool canBePeInterleaved = isPE && mHeader->supportInterleaved();
-    bool encodeOverlap = canBePeInterleaved && (mHeader->mFlags & BIT_ENCODE_PE_BY_OVERLAP);
+
 
     string lastName2;
     uint32 lastX;
     uint32 lastY;
     uint16 lastTile;
     uint8 lastLane;
+    const bool inferNFromQuality = !mHeader->encodeNPos();
+    const char nQuality = mHeader->nBaseQual();
     for(int i=0; i<reads.size(); i++) {
         Read* r = reads[i];
         int rlen = r->length();
-        FastqMeta meta = FastqMeta::parse(r->mName);
+        if (inferNFromQuality) {
+            // The decoder restores N exactly at positions with this quality.
+            for (int p = 0; p < rlen; ++p) {
+                if ((r->mSeq.mStr[p] == 'N') != (r->mQuality[p] == nQuality))
+                    error_exit("Cannot encode this FASTQ losslessly: N positions disagree with the RFQ header's quality score");
+            }
+        }
+        FastqMeta meta = nameForHeader(r->mName, mHeader);
 
         readLenSame &= readLen0 == rlen;
         name1LenSame &= name1Len0 == meta.namePart1.length();
@@ -230,22 +249,14 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
         laneSame  &= lane0 == meta.lane;
         tileSame  &= tile0 == meta.tile;
         name1Same  &= name10 == meta.namePart1;
-        if(!canBePeInterleaved)
-            name2Same  &= name20 == meta.namePart2;
-        else {
-            // read2, check its consistent with read1
-            if(i%2 == 1) {
-                string replacedName2 = lastName2;
-                // !='\0' means it has only one difference
-                if(mHeader->mName2DiffChar != '\0')
-                    replacedName2[mHeader->mName2DiffPos] = mHeader->mName2DiffChar;
-                if(replacedName2 != meta.namePart2) {
-                    canBePeInterleaved = false;
-                    name2Same  &= name20 == meta.namePart2;
-                }
-            } else {
+        name2Same &= name20 == meta.namePart2;
+        if (canBePeInterleaved) {
+            if (i % 2 == 0) {
                 lastName2 = meta.namePart2;
-                name2Same  &= name20 == meta.namePart2;
+                read1SuffixSame &= name20 == meta.namePart2;
+            } else {
+                canBePeInterleaved = matchesMateSuffix(lastName2, meta.namePart2,
+                    mHeader->mName2DiffPos, mHeader->mName2DiffChar);
             }
         }
 
@@ -276,7 +287,9 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     }
 
 
+    bool encodeOverlap = canBePeInterleaved && (mHeader->mFlags & BIT_ENCODE_PE_BY_OVERLAP);
     if(canBePeInterleaved) {
+        name2Same = read1SuffixSame;
         for(int p=0; p<s/2; p++) {
             // only keep read1
             laneBuf[p] = laneBuf[p*2];
@@ -343,7 +356,7 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
         }
 
         if(!name1Same || !name2Same) {
-            FastqMeta meta = FastqMeta::parse(r->mName);
+            FastqMeta meta = nameForHeader(r->mName, mHeader);
             if(!name1Same) {
                 int name1len = meta.namePart1.length();
                 memcpy(name1Buf + name1Copied, meta.namePart1.c_str(), name1len);
@@ -409,12 +422,8 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     int encodedSeqBufLen = (seqCopied + 3) / 4;
     char* seqBufEncoded = new char[encodedSeqBufLen];
     memset(seqBufEncoded, 0, encodedSeqBufLen);
-    // we allocate a little more to guarantee it's enough
-    int qualBufLen = totalReadLen * 1.5;
-    char* qualBufEncoded = new char[qualBufLen];
-    memset(qualBufEncoded, 0, qualBufLen);
-
-    uint32 encodedQualBufLen = encodeSeqQual(seqBufOriginal, qualBufOriginal, seqBufEncoded, qualBufEncoded, seqCopied, qualCopied);
+    vector<uint8> qualBufEncoded;
+    encodeSeqQual(seqBufOriginal, qualBufOriginal, seqBufEncoded, qualBufEncoded, seqCopied, qualCopied);
 
     // if we need to encode N pos, we use the same method as we encode single quality
     uint8* nPosBuf = NULL;
@@ -448,7 +457,7 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     if(name2Same) chunk->mFlags |= BIT_NAME2_SAME;
 
     chunk->mSeqBufSize = encodedSeqBufLen;
-    chunk->mQualBufSize = encodedQualBufLen;
+    chunk->mQualBufSize = qualBufEncoded.size();
 
     if(readLenSame) {
         chunk->mReadLenBuf = new uint8[mHeader->mReadLengthBytes];
@@ -565,10 +574,8 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
 
     chunk->mSeqBuf = seqBufEncoded;
 
-    chunk->mQualBuf = new uint8[encodedQualBufLen];
-    memcpy(chunk->mQualBuf, qualBufEncoded, encodedQualBufLen);
-    delete[] qualBufEncoded;
-    qualBufEncoded = NULL;
+    chunk->mQualBuf = new uint8[chunk->mQualBufSize];
+    memcpy(chunk->mQualBuf, qualBufEncoded.data(), chunk->mQualBufSize);
 
     if(encodeOverlap)
         chunk->mOverlapBuf = overlapBuf;
@@ -585,7 +592,7 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     return chunk;
 }
 
-uint32 RfqCodec::encodeSeqQual(char* seq, uint8* qual, char* seqEncoded, char* qualEncoded, uint32 seqLen, uint32 quaLen) {
+void RfqCodec::encodeSeqQual(char* seq, uint8* qual, char* seqEncoded, vector<uint8>& qualEncoded, uint32 seqLen, uint32 quaLen) {
     // encode seq first
     for(int i=0; i<seqLen; i++) {
         char c = seq[i];
@@ -610,16 +617,15 @@ uint32 RfqCodec::encodeSeqQual(char* seq, uint8* qual, char* seqEncoded, char* q
 
     // dont encode qual
     if(mHeader->mFlags & BIT_DONT_ENCODE_QUAL) {
-        memcpy(qualEncoded, qual, quaLen);
-        return quaLen;
+        qualEncoded.assign(qual, qual + quaLen);
+    } else if (mHeader->mFlags & BIT_ENCODE_QUAL_BY_COL) {
+        encodeQualByCol(qual, quaLen, qualEncoded);
+    } else {
+        qualEncoded.resize(quaLen);
+        const uint32 size = encodeQualRunLenCoding(seq, qual, seqEncoded,
+            reinterpret_cast<char*>(qualEncoded.data()), seqLen, quaLen);
+        qualEncoded.resize(size);
     }
-
-    // encode qual by colum mode (such like NovaSeq data)
-    if(mHeader->mFlags & BIT_ENCODE_QUAL_BY_COL)
-        return encodeQualByCol(seq, qual, seqEncoded, qualEncoded, seqLen, quaLen);
-    else
-        return encodeQualRunLenCoding(seq, qual, seqEncoded, qualEncoded, seqLen, quaLen);
-
 }
 
 uint32 RfqCodec::encodeSingleQualByCol(uint8* qual, uint8 q, uint8* encoded, uint32 quaLen, bool* qualMask) {
@@ -709,59 +715,32 @@ uint32 RfqCodec::encodeSingleQualByCol(uint8* qual, uint8 q, uint8* encoded, uin
     return bufLen;
 }
 
-uint32 RfqCodec::encodeQualByCol(char* seq, uint8* qual, char* seqEncoded, char* qualEncoded, uint32 seqLen, uint32 quaLen) {
-    // encode quality
-    uint8 qualBins = mHeader->normalQualBins();
-    uint8* qualBuf = mHeader->normalQualBuf();
-
-    uint8* qualOut = (uint8*)qualEncoded;
-    uint32 qualBufLen = 0;
-
-    bool* qualMask = new bool[quaLen];
-    memset(qualMask, 0, sizeof(bool)*quaLen);
-
-    //qualOut[0] = qualBins;
-    //qualBufLen++;
-
-    //memcpy(qualOut+qualBufLen, qualBuf, qualBins);
-    //qualBufLen += qualBins;
-
-    uint8* singleQualLenBuf = qualOut + qualBufLen;
-
-    uint32* singleQualLens = new uint32[qualBins];
-    memset(singleQualLens, 0, sizeof(uint32)*qualBins);
-    qualBufLen += sizeof(uint32)*qualBins;
-
-    char mq = mHeader->majorQual();
-
-    for(int i=0; i<qualBins; i++) {
-        singleQualLens[i] = encodeSingleQualByCol(qual, qualBuf[i], qualOut+qualBufLen, quaLen, qualMask);
-        qualBufLen += singleQualLens[i];
+void RfqCodec::encodeQualByCol(uint8* qual, uint32 quaLen, vector<uint8>& encoded) {
+    const uint8 bins = mHeader->normalQualBins();
+    uint8* binValues = mHeader->normalQualBuf();
+    bool* normal = new bool[quaLen]();
+    // For a single column, encoding a distance or run never takes more
+    // bytes than the number of positions it covers.
+    vector<uint8> column(quaLen);
+    encoded.resize(bins * sizeof(uint32));
+    for (uint8 i = 0; i < bins; ++i) {
+        const uint32 bytes = encodeSingleQualByCol(qual, binValues[i], column.data(), quaLen, normal);
+        const uint32 length = adaptToLittleEndian(bytes);
+        memcpy(encoded.data() + i * sizeof(length), &length, sizeof(length));
+        encoded.insert(encoded.end(), column.begin(), column.begin() + bytes);
     }
 
-    // convert to little endian if the system is big endian
-    if(!isLittleEndian()) {
-        for(int i=0; i<qualBins; i++) {
-            singleQualLens[i] = adaptToLittleEndian(singleQualLens[i]);
+    const uint8 major = mHeader->majorQual();
+    for (uint32 i = 0; i < quaLen; ++i) {
+        if (!normal[i] && qual[i] != major) {
+            encoded.push_back(qual[i]);
+            const uint32 pos = adaptToLittleEndian(i);
+            const uint8* bytes = reinterpret_cast<const uint8*>(&pos);
+            encoded.insert(encoded.end(), bytes, bytes + sizeof(pos));
         }
     }
-    memcpy(singleQualLenBuf, singleQualLens, sizeof(uint32)*qualBins);
-
-    for(uint32 i=0; i<quaLen; i++) {
-        // this qual is not normal, and need special handling
-        if(qualMask[i] == false && qual[i] != mq) {
-            qualOut[qualBufLen] = qual[i];
-            qualBufLen++;
-            uint32 lePos = adaptToLittleEndian(i);
-            memcpy(qualOut + qualBufLen, &lePos, sizeof(uint32));
-            qualBufLen += sizeof(uint32);
-        }
-    }
-
-    delete qualBuf;
-    delete singleQualLens;
-    delete qualMask;
-    return qualBufLen;
+    delete[] normal;
+    delete[] binValues;
 }
 
 uint32 RfqCodec::encodeQualRunLenCoding(char* seq, uint8* qual, char* seqEncoded, char* qualEncoded, uint32 seqLen, uint32 quaLen) {
@@ -1042,8 +1021,8 @@ void RfqCodec::decodeQualByCol(RfqChunk* chunk, string& seq, string& qual, uint3
             qual[pos] = q;
     }
 
-    delete qualBuf;
-    delete singleQualLens;
+    delete[] qualBuf;
+    delete[] singleQualLens;
 }
 
 vector<Read*> RfqCodec::decodeChunk(RfqChunk* chunk) {
@@ -1175,30 +1154,39 @@ vector<Read*> RfqCodec::decodeChunk(RfqChunk* chunk) {
         if(peInterleaved)
             xyPos = r/2;
 
-        if(mHeader->hasLane()) {
-            uint8 lane = lane0;
-            if((chunk->mFlags & BIT_LANE_SAME) == false)
-                lane = chunk->mLaneBuf[xyPos];
+        if (mHeader->mAlgorithmVersion == TEMPLATE_ALGORITHM_VER) {
+            const uint8 lane = (chunk->mFlags & BIT_LANE_SAME) ? lane0 : chunk->mLaneBuf[xyPos];
+            const uint16 tile = (chunk->mFlags & BIT_TILE_SAME) ? tile0 : chunk->mTileBuf[xyPos];
+            if (mHeader->nameLayout() == NameLayout::MGI)
+                ss << formatMgiCoords(lane, tile, xBuf[xyPos], yBuf[xyPos]);
+            else
+                ss << FastqMeta::formatAE01(lane, tile, xBuf[xyPos], yBuf[xyPos]);
+        } else {
+            if(mHeader->hasLane()) {
+                uint8 lane = lane0;
+                if((chunk->mFlags & BIT_LANE_SAME) == false)
+                    lane = chunk->mLaneBuf[xyPos];
 
-            ss << ":" << (int)lane;
-        }
+                ss << ":" << (int)lane;
+            }
 
-        if(mHeader->hasTile()) {
-            uint16 tile = tile0;
-            if((chunk->mFlags & BIT_TILE_SAME) == false)
-                tile = chunk->mTileBuf[xyPos];
+            if(mHeader->hasTile()) {
+                uint16 tile = tile0;
+                if((chunk->mFlags & BIT_TILE_SAME) == false)
+                    tile = chunk->mTileBuf[xyPos];
 
-            ss << ":" << tile;
-        }
+                ss << ":" << tile;
+            }
 
-        if(mHeader->hasX()) {
-            uint32 x = xBuf[xyPos];
-            ss << ":" << x;
-        }
+            if(mHeader->hasX()) {
+                uint32 x = xBuf[xyPos];
+                ss << ":" << x;
+            }
 
-        if(mHeader->hasY()) {
-            uint32 y = yBuf[xyPos];
-            ss << ":" << y;
+            if(mHeader->hasY()) {
+                uint32 y = yBuf[xyPos];
+                ss << ":" << y;
+            }
         }
 
         if(mHeader->hasName2()) {

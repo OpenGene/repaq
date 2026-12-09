@@ -291,9 +291,13 @@ ReadPair* FastqReaderPair::read(){
 		r = mLeft->read();
 	else
 		r = mRight->read();
-	if(!l || !r){
+	if (l == NULL && r == NULL)
 		return NULL;
-	} else {
-		return new ReadPair(l, r);
+	if (l == NULL || r == NULL) {
+		delete l;
+		delete r;
+		error_exit(mInterleaved ? "Interleaved FASTQ ends with an unpaired read"
+		                        : "Paired FASTQ files have different numbers of reads");
 	}
+	return new ReadPair(l, r);
 }
