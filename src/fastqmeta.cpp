@@ -1,6 +1,8 @@
 #include "fastqmeta.h"
 #include <iostream>
 #include <limits>
+#include <cstdio>
+#include "util.h"
 
 FastqMeta::FastqMeta(){
     lane = 0;
@@ -79,6 +81,56 @@ FastqMeta FastqMeta::parse(string name) {
     return meta;
 }
 
+// RFQ v3 template 1 is exactly :Ldd:RdddCddd:dddd:dddd.
+string FastqMeta::formatAE01(uint8 lane, uint16 tile, uint32 x, uint32 y) {
+    if (lane > 99 || x > 9999 || y > 9999)
+        error_exit("AE01 template coordinate outside the declared fixed width");
+    char fields[24];
+    std::snprintf(fields, sizeof(fields), ":L%02u:R%03uC%03u:%04u:%04u",
+                  unsigned(lane), unsigned(tile) / 1000, unsigned(tile) % 1000, x, y);
+    return string(fields);
+}
+
+static bool fixedDigits(const string& text, size_t offset, size_t width, uint32& result) {
+    result = 0;
+    for (size_t i = 0; i < width; ++i) {
+        const char c = text[offset + i];
+        if (c < '0' || c > '9') return false;
+        result = 10 * result + (c - '0');
+    }
+    return true;
+}
+
+bool FastqMeta::tryParseAE01(const string& name, FastqMeta& out) {
+    const size_t width = 23; // :Ldd:RdddCddd:dddd:dddd
+    const size_t pos = name.find(":L");
+    if (pos == string::npos || pos > 255 || name.size() - pos < width ||
+        name.size() - pos - width > 255 || name.find_first_of(" \t") < pos)
+        return false;
+    const size_t end = pos + width;
+    if (end < name.size() && name[end] != ' ' && name[end] != ':' && name[end] != '\t')
+        return false;
+
+    uint32 lane, row, col, x, y;
+    if (!fixedDigits(name, pos + 2, 2, lane) || !fixedDigits(name, pos + 6, 3, row) ||
+        !fixedDigits(name, pos + 10, 3, col) || !fixedDigits(name, pos + 14, 4, x) ||
+        !fixedDigits(name, pos + 19, 4, y))
+        return false;
+    const uint32 tile = row * 1000 + col;
+    if (tile > numeric_limits<uint16>::max() ||
+        name.compare(pos, width, formatAE01(static_cast<uint8>(lane), static_cast<uint16>(tile), x, y)) != 0)
+        return false;
+
+    out.namePart1 = name.substr(0, pos);
+    out.namePart2 = name.substr(end);
+    out.lane = static_cast<uint8>(lane);
+    out.tile = static_cast<uint16>(tile);
+    out.x = x;
+    out.y = y;
+    out.hasLaneTileXY = true;
+    return true;
+}
+
 bool FastqMeta::test() {
     FastqMeta meta = FastqMeta::parse("@A00251:28:H3YV7DSXX:40:1101:2356:1000 1:N:0:TAAGTGGC");
     meta.print();
@@ -128,6 +180,19 @@ bool FastqMeta::test() {
         const string longSuffix = " " + string(length - 1, 'U');
         if (parse(longPrefix + ":1:2:3:4").hasLaneTileXY != (length == 255) ||
                 parse(prefix + ":1:2:3:4" + longSuffix).hasLaneTileXY != (length == 255))
+            return false;
+    }
+    const string ae01 = ":L00:R065C535:0000:9999";
+    FastqMeta formatted;
+    if (!tryParseAE01(prefix + ae01 + "\t1:N", formatted) || !formatted.hasLaneTileXY ||
+        formatted.namePart1 != prefix || formatted.namePart2 != "\t1:N" ||
+        formatted.lane != 0 || formatted.tile != 65535 || formatted.x != 0 || formatted.y != 9999 ||
+        formatAE01(formatted.lane, formatted.tile, formatted.x, formatted.y) != ae01)
+        return false;
+    for (const string& bad : {prefix + ":L00:R065C536:0000:9999", prefix + ":L00:R000C005:0001",
+                              prefix + ":L00:R000X005:0001:0000", prefix + ae01 + "0",
+                              string(256, 'X') + ae01, prefix + ae01 + " " + string(255, 'X')}) {
+        if (tryParseAE01(bad, formatted) || formatted.tile != 65535 || formatted.namePart1 != prefix)
             return false;
     }
     return true;

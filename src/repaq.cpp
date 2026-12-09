@@ -536,33 +536,35 @@ static bool canRescanFastq(const string& path) {
            stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
 }
 
-static bool allNamesHaveCoordinates(const string& path) {
+static bool allNamesMatch(const string& path, NameLayout layout) {
     FastqReader reader(path);
     while (Read* read = reader.read()) {
-        bool hasCoordinates = FastqMeta::parse(read->mName).hasLaneTileXY;
+        FastqMeta meta;
+        bool matches = parseNameLayout(layout, read->mName, meta);
         delete read;
-        if (!hasCoordinates)
+        if (!matches)
             return false;
     }
     return true;
 }
 
-// RFQ v2 chooses one name layout for the entire file. makeHeader has already
+// RFQ chooses one name layout for the entire file. makeHeader has already
 // checked the buffered reads. For larger files, verify the layout before it is
 // written. Streams cannot be read twice, so store their read names literally.
 static void selectNameLayout(RfqHeader* header, const Options& options) {
-    if (!header->hasLane())
+    const NameLayout layout = header->nameLayout();
+    if (layout == NameLayout::Literal)
         return;
     const bool hasMateFile = !options.interleavedInput && !options.in2.empty();
     if (!options.inputFromSTDIN && canRescanFastq(options.in1) &&
             (!hasMateFile || canRescanFastq(options.in2))) {
-        if (allNamesHaveCoordinates(options.in1) &&
-                (!hasMateFile || allNamesHaveCoordinates(options.in2)))
+        if (allNamesMatch(options.in1, layout) &&
+                (!hasMateFile || allNamesMatch(options.in2, layout)))
             return;
     }
 
-    header->mFlags &= ~(BIT_HAS_LANE | BIT_HAS_TILE | BIT_HAS_X | BIT_HAS_Y | BIT_ENCODE_PE_BY_OVERLAP);
-    header->mFlags |= BIT_HAS_NAME2;
+    header->setNameLayout(NameLayout::Literal);
+    header->mFlags &= ~BIT_ENCODE_PE_BY_OVERLAP;
     header->mSupportInterleaved = false;
     header->mName2DiffPos = 0;
     header->mName2DiffChar = 0;

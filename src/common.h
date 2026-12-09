@@ -3,6 +3,7 @@
 
 #define VERSION_NUM "0.5.1"
 #define ALGORITHM_VER 2
+#define TEMPLATE_ALGORITHM_VER 3
 
 #define _DEBUG false
 

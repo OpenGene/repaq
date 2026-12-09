@@ -22,6 +22,9 @@ public:
     FastqMeta();
     void print();
     static FastqMeta parse(string name);
+    // A nonmatching name leaves out unchanged.
+    static bool tryParseAE01(const string& name, FastqMeta& out);
+    static string formatAE01(uint8 lane, uint16 tile, uint32 x, uint32 y);
     static bool test();
 
 public:

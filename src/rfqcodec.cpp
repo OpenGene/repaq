@@ -1,17 +1,17 @@
 #include "rfqcodec.h"
 #include <time.h>
 #include "util.h"
-#include "fastqmeta.h"
+#include "mginame.h"
 #include <memory.h>
 #include <sstream>
 #include "endian.h"
 
-// In RFQ v2 the header selects the coordinate layout for every chunk.
+// The RFQ header selects the coordinate layout for every chunk.
 static FastqMeta nameForHeader(const string& name, RfqHeader* header) {
-    if (header->hasLane()) {
-        FastqMeta meta = FastqMeta::parse(name);
-        if (!meta.hasLaneTileXY)
-            error_exit("Read name cannot be represented by this RFQ coordinate header");
+    if (header->nameLayout() != NameLayout::Literal) {
+        FastqMeta meta;
+        if (!parseNameLayout(header->nameLayout(), name, meta))
+            error_exit("Read name does not match the template recorded in the RFQ header");
         return meta;
     }
 
@@ -35,7 +35,7 @@ static bool matchesMateSuffix(string left, const string& right, size_t pos, char
     return left == right;
 }
 
-RfqCodec::RfqCodec(){
+RfqCodec::RfqCodec() {
     mHeader = NULL;
 }
 
@@ -51,28 +51,23 @@ RfqHeader* RfqCodec::makeHeader(vector<Read*>& reads) {
         return NULL;
 
     RfqHeader* header = new RfqHeader();
-    bool hasLaneTileXY = true;
+    NameLayout layout = detectNameLayout(reads.front()->mName);
     int maxReadLen = 0;
 
     string qualStr;
 
     for(int i=0; i<reads.size(); i++) {
         Read* r = reads[i];
-        FastqMeta meta = FastqMeta::parse(r->mName);
-        hasLaneTileXY &= meta.hasLaneTileXY;
+        FastqMeta meta;
+        if (layout != NameLayout::Literal && !parseNameLayout(layout, r->mName, meta))
+            layout = NameLayout::Literal;
         maxReadLen = max(maxReadLen, r->length());
         qualStr += r->mQuality;
     }
 
-    if(hasLaneTileXY) {
-        header->mFlags |= BIT_HAS_LANE;
-        header->mFlags |= BIT_HAS_TILE;
-        header->mFlags |= BIT_HAS_X;
-        header->mFlags |= BIT_HAS_Y;
-    }
-    header->mFlags |= BIT_HAS_NAME2;
+    header->setNameLayout(layout);
 
-    header->makeQualityTable(reads, hasLaneTileXY);
+    header->makeQualityTable(reads, layout != NameLayout::Literal);
 
     if(maxReadLen>65535)
         header->mReadLengthBytes = 4;
@@ -92,7 +87,7 @@ RfqHeader* RfqCodec::makeHeader(vector<ReadPair*>& pairs) {
     vector<Read*> allReads;
 
     RfqHeader* header = new RfqHeader();
-    bool hasLaneTileXY = true;
+    NameLayout layout = detectNameLayout(pairs.front()->mLeft->mName);
     int maxReadLen = 0;
 
     bool supportInterleaved = true;
@@ -108,14 +103,14 @@ RfqHeader* RfqCodec::makeHeader(vector<ReadPair*>& pairs) {
         allReads.push_back(r2);
         qualStr += r1->mQuality;
         qualStr += r2->mQuality;
-        FastqMeta meta1 = FastqMeta::parse(r1->mName);
-        FastqMeta meta2 = FastqMeta::parse(r2->mName);
-        hasLaneTileXY &= meta1.hasLaneTileXY;
-        hasLaneTileXY &= meta2.hasLaneTileXY;
+        FastqMeta meta1, meta2;
+        if (layout != NameLayout::Literal &&
+                (!parseNameLayout(layout, r1->mName, meta1) || !parseNameLayout(layout, r2->mName, meta2)))
+            layout = NameLayout::Literal;
         maxReadLen = max(maxReadLen, r1->length());
         maxReadLen = max(maxReadLen, r2->length());
 
-        if(!hasLaneTileXY)
+        if(layout == NameLayout::Literal)
             supportInterleaved = false;
         else if(supportInterleaved){
             if(i == 0) {
@@ -141,15 +136,9 @@ RfqHeader* RfqCodec::makeHeader(vector<ReadPair*>& pairs) {
         header->mFlags |= BIT_ENCODE_PE_BY_OVERLAP;
     }
 
-    header->makeQualityTable(allReads, hasLaneTileXY);
+    header->makeQualityTable(allReads, layout != NameLayout::Literal);
 
-    if(hasLaneTileXY) {
-        header->mFlags |= BIT_HAS_LANE;
-        header->mFlags |= BIT_HAS_TILE;
-        header->mFlags |= BIT_HAS_X;
-        header->mFlags |= BIT_HAS_Y;
-    }
-    header->mFlags |= BIT_HAS_NAME2;
+    header->setNameLayout(layout);
 
     header->mFlags |= BIT_PAIRED_END;
 
@@ -1156,30 +1145,39 @@ vector<Read*> RfqCodec::decodeChunk(RfqChunk* chunk) {
         if(peInterleaved)
             xyPos = r/2;
 
-        if(mHeader->hasLane()) {
-            uint8 lane = lane0;
-            if((chunk->mFlags & BIT_LANE_SAME) == false)
-                lane = chunk->mLaneBuf[xyPos];
+        if (mHeader->mAlgorithmVersion == TEMPLATE_ALGORITHM_VER) {
+            const uint8 lane = (chunk->mFlags & BIT_LANE_SAME) ? lane0 : chunk->mLaneBuf[xyPos];
+            const uint16 tile = (chunk->mFlags & BIT_TILE_SAME) ? tile0 : chunk->mTileBuf[xyPos];
+            if (mHeader->nameLayout() == NameLayout::MGI)
+                ss << formatMgiCoords(lane, tile, xBuf[xyPos], yBuf[xyPos]);
+            else
+                ss << FastqMeta::formatAE01(lane, tile, xBuf[xyPos], yBuf[xyPos]);
+        } else {
+            if(mHeader->hasLane()) {
+                uint8 lane = lane0;
+                if((chunk->mFlags & BIT_LANE_SAME) == false)
+                    lane = chunk->mLaneBuf[xyPos];
 
-            ss << ":" << (int)lane;
-        }
+                ss << ":" << (int)lane;
+            }
 
-        if(mHeader->hasTile()) {
-            uint16 tile = tile0;
-            if((chunk->mFlags & BIT_TILE_SAME) == false)
-                tile = chunk->mTileBuf[xyPos];
+            if(mHeader->hasTile()) {
+                uint16 tile = tile0;
+                if((chunk->mFlags & BIT_TILE_SAME) == false)
+                    tile = chunk->mTileBuf[xyPos];
 
-            ss << ":" << tile;
-        }
+                ss << ":" << tile;
+            }
 
-        if(mHeader->hasX()) {
-            uint32 x = xBuf[xyPos];
-            ss << ":" << x;
-        }
+            if(mHeader->hasX()) {
+                uint32 x = xBuf[xyPos];
+                ss << ":" << x;
+            }
 
-        if(mHeader->hasY()) {
-            uint32 y = yBuf[xyPos];
-            ss << ":" << y;
+            if(mHeader->hasY()) {
+                uint32 y = yBuf[xyPos];
+                ss << ":" << y;
+            }
         }
 
         if(mHeader->hasName2()) {

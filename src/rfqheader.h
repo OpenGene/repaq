@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "common.h"
+#include "namelayout.h"
 #include <iostream>
 #include "read.h"
 
@@ -46,6 +47,8 @@ public:
     RfqHeader();
     void read(istream& ifs);
     void write(ostream& ofs);
+    NameLayout nameLayout() const;
+    void setNameLayout(NameLayout layout);
     bool hasLane();
     bool hasTile();
     bool hasX();
@@ -84,6 +87,7 @@ public:
     char mRepaqVersion[5];
     // to support backward compatibility
     char mAlgorithmVersion;
+    uint8 mNameTemplateId;
     uint8 mReadLengthBytes;
     uint16 mFlags;
     char mOverlapShift;

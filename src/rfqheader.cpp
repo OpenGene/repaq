@@ -16,30 +16,58 @@ RfqHeader::RfqHeader(){
     mOverlapShift = -24;
 }
 
+NameLayout RfqHeader::nameLayout() const {
+    if (mAlgorithmVersion == TEMPLATE_ALGORITHM_VER)
+        return static_cast<NameLayout>(mNameTemplateId);
+    return (mFlags & BIT_HAS_LANE) ? NameLayout::Illumina : NameLayout::Literal;
+}
+
+void RfqHeader::setNameLayout(NameLayout layout) {
+    const bool extended = layout == NameLayout::AE01 || layout == NameLayout::MGI;
+    mAlgorithmVersion = extended ? TEMPLATE_ALGORITHM_VER : ALGORITHM_VER;
+    mNameTemplateId = extended ? static_cast<uint8>(layout) : 0;
+    const uint16 coordinates = BIT_HAS_LANE | BIT_HAS_TILE | BIT_HAS_X | BIT_HAS_Y;
+    mFlags |= BIT_HAS_NAME2;
+    if (layout == NameLayout::Literal)
+        mFlags &= ~coordinates;
+    else
+        mFlags |= coordinates;
+}
+
 void RfqHeader::read(istream& ifs) {
-    ifs.read(mRepaqFlag, 3);
+    if (!ifs.read(mRepaqFlag, 3) || memcmp(mRepaqFlag, "RFQ", 3) != 0)
+        error_exit("Not a valid repaq file!");
     ifs.read(mRepaqVersion, 5);
-    ifs.read(&mAlgorithmVersion, 1);
-    if(ALGORITHM_VER != mAlgorithmVersion) {
+    if (!ifs.read(&mAlgorithmVersion, 1))
+        error_exit("Truncated RFQ header");
+    if (mAlgorithmVersion == TEMPLATE_ALGORITHM_VER) {
+        if (!ifs.read(reinterpret_cast<char*>(&mNameTemplateId), 1) ||
+            (mNameTemplateId != static_cast<uint8>(NameLayout::AE01) &&
+             mNameTemplateId != static_cast<uint8>(NameLayout::MGI)))
+            error_exit("Unknown RFQ v3 read-name template");
+    } else if (mAlgorithmVersion != ALGORITHM_VER) {
         error_exit("The data is encoded by different version of repaq, please try repaq v" + string(mRepaqVersion, 5) + ". \nSee: https://github.com/OpenGene/repaq/releases");
     }
     ifs.read((char*)&mReadLengthBytes, 1);
     //ifs.read((char*)&mFlags, 2);
     mFlags = readLittleEndian16(ifs);
+    const uint16 required = BIT_HAS_LANE | BIT_HAS_TILE | BIT_HAS_X | BIT_HAS_Y | BIT_HAS_NAME2;
+    if (mAlgorithmVersion == TEMPLATE_ALGORITHM_VER && (mFlags & required) != required)
+        error_exit("Incomplete RFQ v3 coordinate layout");
     ifs.read((char*)&mName2DiffPos, 1);
     ifs.read(&mName2DiffChar, 1);
     ifs.read(&mNBaseQual, 1);
     ifs.read(&mOverlapShift, 1);
     ifs.read((char*)&mQualBins, 1);
+    if (!ifs || (mReadLengthBytes != 1 && mReadLengthBytes != 2 && mReadLengthBytes != 4) ||
+        mQualBins == 0 || mQualBins > 129)
+        error_exit("Invalid or truncated RFQ header");
 
     mQualBuf = new uint8[mQualBins];
-    ifs.read((char*)mQualBuf, mQualBins);
+    if (!ifs.read((char*)mQualBuf, mQualBins))
+        error_exit("Truncated RFQ quality table");
 
     makeQualBitTable();
-
-    if(mRepaqFlag[0] != 'R' || mRepaqFlag[1] != 'F' || mRepaqFlag[2] != 'Q') {
-        error_exit("Not a valid repaq file!");
-    }
 }
 
 bool RfqHeader::identicalWith(RfqHeader* other) {
@@ -52,6 +80,7 @@ bool RfqHeader::identicalWith(RfqHeader* other) {
             return false;
     }
     if(mAlgorithmVersion != other->mAlgorithmVersion) return false;
+    if(mNameTemplateId != other->mNameTemplateId) return false;
     if(mReadLengthBytes != other->mReadLengthBytes) return false;
     if(mFlags != other->mFlags) return false;
     if(mOverlapShift != other->mOverlapShift) return false;
@@ -85,6 +114,8 @@ void RfqHeader::write(ostream& ofs) {
     ofs.write(mRepaqFlag, 3);
     ofs.write(mRepaqVersion, 5);
     ofs.write(&mAlgorithmVersion, 1);
+    if (mAlgorithmVersion == TEMPLATE_ALGORITHM_VER)
+        ofs.write(reinterpret_cast<const char*>(&mNameTemplateId), 1);
     ofs.write((const char*)&mReadLengthBytes, 1);
     //ofs.write((const char*)&mFlags, 2);
     writeLittleEndian(ofs, mFlags);
