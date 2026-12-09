@@ -227,9 +227,18 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     uint32 lastY;
     uint16 lastTile;
     uint8 lastLane;
+    const bool inferNFromQuality = !mHeader->encodeNPos();
+    const char nQuality = mHeader->nBaseQual();
     for(int i=0; i<reads.size(); i++) {
         Read* r = reads[i];
         int rlen = r->length();
+        if (inferNFromQuality) {
+            // The decoder restores N exactly at positions with this quality.
+            for (int p = 0; p < rlen; ++p) {
+                if ((r->mSeq.mStr[p] == 'N') != (r->mQuality[p] == nQuality))
+                    error_exit("Cannot encode this FASTQ losslessly: N positions disagree with the RFQ header's quality score");
+            }
+        }
         FastqMeta meta = nameForHeader(r->mName, mHeader);
 
         readLenSame &= readLen0 == rlen;
