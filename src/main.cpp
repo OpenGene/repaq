@@ -1,16 +1,149 @@
 #include <stdio.h>
-#include <time.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include "cmdline.h"
 #include "common.h"
 #include "options.h"
 #include "unittest.h"
-#include <sstream>
 #include <iostream>
 #include <unistd.h>
 #include "repaq.h"
 #include "util.h"
 
-string command;
+// Wait for both programs: successful xz output alone does not prove the
+// encoder completed, and a successful decode cannot validate the xz trailer.
+static bool succeeded(pid_t child) {
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void redirectOrExit(int from, int to) {
+    if (dup2(from, to) == -1) {
+        perror("dup2");
+        _exit(1);
+    }
+}
+
+static int runWithXz(Options opt, int threads, int compression) {
+    const bool encode = opt.mode == REPAQ_COMPRESS;
+    vector<string> args = {"xz", "-c"};
+    if (encode) {
+        if (threads > 1)
+            args.push_back("-T" + to_string(threads));
+        if (compression <= 4) {
+            args.push_back("-" + to_string(compression + 5));
+        } else {
+            const uint32 mib = compression == 9 ? 1536 : (64u << (compression - 4));
+            args.push_back("--lzma2=dict=" + to_string(mib * 1024u * 1024u));
+        }
+        if (compression >= 4 && threads > 1)
+            cerr << "WARNING: xz may use a single thread at this compression level." << endl;
+    } else {
+        args.push_back("-d");
+        args.push_back("--");
+        args.push_back(opt.mode == REPAQ_COMPARE ? opt.rfqCompare : opt.in1);
+    }
+    vector<char*> argv;
+    for (string& arg : args) argv.push_back(&arg[0]);
+    argv.push_back(NULL);
+
+    int stream[2];
+    if (pipe(stream) == -1) error_exit("Cannot create the xz pipe");
+    const string destination = opt.out1;
+    string temporary;
+    int output = -1;
+    if (encode) {
+        // Publish only after both children succeed. mkstemp uses the output
+        // directory so that promotion is a single filesystem rename.
+        struct stat info;
+        const bool exists = lstat(destination.c_str(), &info) == 0;
+        if (!exists && errno != ENOENT) error_exit("Cannot inspect archive " + destination);
+        if (exists && !S_ISREG(info.st_mode)) {
+            // Opening a named pipe or a symbolic link preserves its target.
+            output = open(destination.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        } else {
+            const size_t slash = destination.find_last_of('/');
+            temporary = destination.substr(0, slash == string::npos ? 0 : slash + 1) + ".repaq-XXXXXX";
+            output = mkstemp(&temporary[0]);
+            if (output >= 0) {
+                const mode_t mask = umask(0);
+                umask(mask);
+                const mode_t mode = exists ? info.st_mode & 0777 : 0666 & ~mask;
+                if (fchmod(output, mode) < 0) {
+                    close(output);
+                    unlink(temporary.c_str());
+                    error_exit("Cannot set archive permissions for " + destination);
+                }
+            }
+        }
+        if (output < 0) error_exit("Cannot open archive output for " + destination);
+    }
+
+    pid_t xz = fork();
+    if (xz == 0) {
+        if (encode) {
+            redirectOrExit(stream[0], STDIN_FILENO);
+            redirectOrExit(output, STDOUT_FILENO);
+            close(output);
+        } else {
+            redirectOrExit(stream[1], STDOUT_FILENO);
+        }
+        close(stream[0]);
+        close(stream[1]);
+        execvp("xz", argv.data());
+        perror("xz");
+        _exit(127);
+    }
+    if (output >= 0) close(output);
+
+    pid_t codec = xz < 0 ? -1 : fork();
+    if (codec == 0) {
+        if (encode) {
+            redirectOrExit(stream[1], STDOUT_FILENO);
+            opt.outputToSTDOUT = true;
+            opt.out1 = "/dev/stdout";
+        } else {
+            redirectOrExit(stream[0], STDIN_FILENO);
+            opt.inputFromSTDIN = true;
+            (opt.mode == REPAQ_COMPARE ? opt.rfqCompare : opt.in1) = "/dev/stdin";
+        }
+        close(stream[0]);
+        close(stream[1]);
+        Repaq(&opt).run();
+        if (opt.mode == REPAQ_COMPARE) {
+            // A read mismatch stops comparison early. Let xz finish checking
+            // the container without treating that normal return as a SIGPIPE.
+            char buffer[65536];
+            ssize_t n;
+            do {
+                n = read(STDIN_FILENO, buffer, sizeof(buffer));
+            } while (n > 0 || (n < 0 && errno == EINTR));
+            if (n < 0) _exit(1);
+        }
+        cout.flush();
+        cerr.flush();
+        _exit(0);
+    }
+    close(stream[0]);
+    close(stream[1]);
+    const bool codecOk = codec > 0 && succeeded(codec);
+    const bool xzOk = xz > 0 && succeeded(xz);
+    if (!codecOk || !xzOk) {
+        if (!temporary.empty()) unlink(temporary.c_str());
+        error_exit(codecOk ? "xz failed" : "repaq failed while processing the xz stream");
+    }
+    if (!temporary.empty() && rename(temporary.c_str(), destination.c_str()) == -1) {
+        unlink(temporary.c_str());
+        error_exit("Cannot publish archive " + destination);
+    }
+    return 0;
+}
 
 int main(int argc, char* argv[]){
     // display version info if no argument is given
@@ -55,8 +188,6 @@ int main(int argc, char* argv[]){
         return 0;
     }
     
-
-    time_t t1 = time(NULL);
 
     Options opt;
 
@@ -114,12 +245,6 @@ int main(int argc, char* argv[]){
 
     opt.validate();
 
-    stringstream ss;
-    for(int i=0;i<argc;i++){
-        ss << argv[i] << " ";
-    }
-    command = ss.str();
-
     if(ends_with(opt.in1, ".xz") || ends_with(opt.rfqCompare, ".xz")) {
         if(opt.inputFromSTDIN)
             error_exit("STDIN cannot be read when the input is a .xz file");
@@ -130,56 +255,11 @@ int main(int argc, char* argv[]){
             error_exit("STDOUT cannot be written when the output is a .xz file");
     }
 
-    // deal with xz
-    if(opt.mode == REPAQ_COMPRESS && ends_with(opt.out1, ".xz")) {
-        replaceAll(command, opt.out1, "");
-        replaceAll(command, " -o ", " ");
-        replaceAll(command, " --out1=", "");
-        command = command + " --stdout | xz -z -c";
-        if(threadNum > 1)
-            command += " -T" + to_string(threadNum);
-        if(compression <=4 ) {
-            // equal to xz -6/7/8/9
-            command += " -" + to_string(compression + 5);
-        } else {
-            uint32 dictSize = (64 * 1024 * 1024) << (compression - 4);
-            if(compression == 9)
-                dictSize = 1536 * 1024 * 1024;
-            command += " --lzma2=\"dict=" + to_string(dictSize) +  "\"";
-        }
-        command = command + " > " + opt.out1;
+    if ((opt.mode == REPAQ_COMPRESS && ends_with(opt.out1, ".xz")) ||
+        (opt.mode == REPAQ_DECOMPRESS && ends_with(opt.in1, ".xz")) ||
+        (opt.mode == REPAQ_COMPARE && ends_with(opt.rfqCompare, ".xz")))
+        return runWithXz(opt, threadNum, compression);
 
-        if(compression >=4 && threadNum>1) {
-            cerr << "WARNING: when repaq compression level is >= 4, only single thread will be used for xz. Your options: compression = " << compression << ", thread = " << threadNum << endl;
-        }
-
-        int ret = system(command.c_str());
-        if(ret != 0) {
-            error_exit("failed to call xz, please confirm that xz is installed in your system");
-        }
-    } else if(opt.mode == REPAQ_DECOMPRESS && ends_with(opt.in1, ".xz")) {
-        replaceAll(command, opt.in1, " ");
-        replaceAll(command, " -i ", " ");
-        replaceAll(command, " --in1=", "");
-        command = "xz -d -c " + opt.in1 + "| " + command + " --stdin " ;
-        int ret = system(command.c_str());
-        if(ret != 0) {
-            error_exit("failed to call xz, please confirm that xz is installed in your system");
-        }
-    }  else if(opt.mode == REPAQ_COMPARE && ends_with(opt.rfqCompare, ".xz")) {
-        replaceAll(command, opt.rfqCompare, "");
-        replaceAll(command, " -r ", " ");
-        replaceAll(command, " --rfq_to_compare=", "");
-        command = "xz -d -c " + opt.rfqCompare + "| " + command + " --stdin " ;
-        int ret = system(command.c_str());
-        if(ret != 0) {
-            error_exit("failed to call xz, please confirm that xz is installed in your system");
-        }
-    } else {
-
-        Repaq repaq(&opt);
-        repaq.run();
-
-        return 0;
-    }
+    Repaq(&opt).run();
+    return 0;
 }
