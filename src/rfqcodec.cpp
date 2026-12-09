@@ -424,12 +424,8 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     int encodedSeqBufLen = (seqCopied + 3) / 4;
     char* seqBufEncoded = new char[encodedSeqBufLen];
     memset(seqBufEncoded, 0, encodedSeqBufLen);
-    // we allocate a little more to guarantee it's enough
-    int qualBufLen = totalReadLen * 1.5;
-    char* qualBufEncoded = new char[qualBufLen];
-    memset(qualBufEncoded, 0, qualBufLen);
-
-    uint32 encodedQualBufLen = encodeSeqQual(seqBufOriginal, qualBufOriginal, seqBufEncoded, qualBufEncoded, seqCopied, qualCopied);
+    vector<uint8> qualBufEncoded;
+    encodeSeqQual(seqBufOriginal, qualBufOriginal, seqBufEncoded, qualBufEncoded, seqCopied, qualCopied);
 
     // if we need to encode N pos, we use the same method as we encode single quality
     uint8* nPosBuf = NULL;
@@ -463,7 +459,7 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     if(name2Same) chunk->mFlags |= BIT_NAME2_SAME;
 
     chunk->mSeqBufSize = encodedSeqBufLen;
-    chunk->mQualBufSize = encodedQualBufLen;
+    chunk->mQualBufSize = qualBufEncoded.size();
 
     if(readLenSame) {
         chunk->mReadLenBuf = new uint8[mHeader->mReadLengthBytes];
@@ -580,10 +576,8 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
 
     chunk->mSeqBuf = seqBufEncoded;
 
-    chunk->mQualBuf = new uint8[encodedQualBufLen];
-    memcpy(chunk->mQualBuf, qualBufEncoded, encodedQualBufLen);
-    delete[] qualBufEncoded;
-    qualBufEncoded = NULL;
+    chunk->mQualBuf = new uint8[chunk->mQualBufSize];
+    memcpy(chunk->mQualBuf, qualBufEncoded.data(), chunk->mQualBufSize);
 
     if(encodeOverlap)
         chunk->mOverlapBuf = overlapBuf;
@@ -600,7 +594,7 @@ RfqChunk* RfqCodec::encodeChunk(vector<Read*>& reads, bool isPE) {
     return chunk;
 }
 
-uint32 RfqCodec::encodeSeqQual(char* seq, uint8* qual, char* seqEncoded, char* qualEncoded, uint32 seqLen, uint32 quaLen) {
+void RfqCodec::encodeSeqQual(char* seq, uint8* qual, char* seqEncoded, vector<uint8>& qualEncoded, uint32 seqLen, uint32 quaLen) {
     // encode seq first
     for(int i=0; i<seqLen; i++) {
         char c = seq[i];
@@ -625,16 +619,15 @@ uint32 RfqCodec::encodeSeqQual(char* seq, uint8* qual, char* seqEncoded, char* q
 
     // dont encode qual
     if(mHeader->mFlags & BIT_DONT_ENCODE_QUAL) {
-        memcpy(qualEncoded, qual, quaLen);
-        return quaLen;
+        qualEncoded.assign(qual, qual + quaLen);
+    } else if (mHeader->mFlags & BIT_ENCODE_QUAL_BY_COL) {
+        encodeQualByCol(qual, quaLen, qualEncoded);
+    } else {
+        qualEncoded.resize(quaLen);
+        const uint32 size = encodeQualRunLenCoding(seq, qual, seqEncoded,
+            reinterpret_cast<char*>(qualEncoded.data()), seqLen, quaLen);
+        qualEncoded.resize(size);
     }
-
-    // encode qual by colum mode (such like NovaSeq data)
-    if(mHeader->mFlags & BIT_ENCODE_QUAL_BY_COL)
-        return encodeQualByCol(seq, qual, seqEncoded, qualEncoded, seqLen, quaLen);
-    else
-        return encodeQualRunLenCoding(seq, qual, seqEncoded, qualEncoded, seqLen, quaLen);
-
 }
 
 uint32 RfqCodec::encodeSingleQualByCol(uint8* qual, uint8 q, uint8* encoded, uint32 quaLen, bool* qualMask) {
@@ -724,59 +717,32 @@ uint32 RfqCodec::encodeSingleQualByCol(uint8* qual, uint8 q, uint8* encoded, uin
     return bufLen;
 }
 
-uint32 RfqCodec::encodeQualByCol(char* seq, uint8* qual, char* seqEncoded, char* qualEncoded, uint32 seqLen, uint32 quaLen) {
-    // encode quality
-    uint8 qualBins = mHeader->normalQualBins();
-    uint8* qualBuf = mHeader->normalQualBuf();
-
-    uint8* qualOut = (uint8*)qualEncoded;
-    uint32 qualBufLen = 0;
-
-    bool* qualMask = new bool[quaLen];
-    memset(qualMask, 0, sizeof(bool)*quaLen);
-
-    //qualOut[0] = qualBins;
-    //qualBufLen++;
-
-    //memcpy(qualOut+qualBufLen, qualBuf, qualBins);
-    //qualBufLen += qualBins;
-
-    uint8* singleQualLenBuf = qualOut + qualBufLen;
-
-    uint32* singleQualLens = new uint32[qualBins];
-    memset(singleQualLens, 0, sizeof(uint32)*qualBins);
-    qualBufLen += sizeof(uint32)*qualBins;
-
-    char mq = mHeader->majorQual();
-
-    for(int i=0; i<qualBins; i++) {
-        singleQualLens[i] = encodeSingleQualByCol(qual, qualBuf[i], qualOut+qualBufLen, quaLen, qualMask);
-        qualBufLen += singleQualLens[i];
+void RfqCodec::encodeQualByCol(uint8* qual, uint32 quaLen, vector<uint8>& encoded) {
+    const uint8 bins = mHeader->normalQualBins();
+    uint8* binValues = mHeader->normalQualBuf();
+    bool* normal = new bool[quaLen]();
+    // For a single column, encoding a distance or run never takes more
+    // bytes than the number of positions it covers.
+    vector<uint8> column(quaLen);
+    encoded.resize(bins * sizeof(uint32));
+    for (uint8 i = 0; i < bins; ++i) {
+        const uint32 bytes = encodeSingleQualByCol(qual, binValues[i], column.data(), quaLen, normal);
+        const uint32 length = adaptToLittleEndian(bytes);
+        memcpy(encoded.data() + i * sizeof(length), &length, sizeof(length));
+        encoded.insert(encoded.end(), column.begin(), column.begin() + bytes);
     }
 
-    // convert to little endian if the system is big endian
-    if(!isLittleEndian()) {
-        for(int i=0; i<qualBins; i++) {
-            singleQualLens[i] = adaptToLittleEndian(singleQualLens[i]);
+    const uint8 major = mHeader->majorQual();
+    for (uint32 i = 0; i < quaLen; ++i) {
+        if (!normal[i] && qual[i] != major) {
+            encoded.push_back(qual[i]);
+            const uint32 pos = adaptToLittleEndian(i);
+            const uint8* bytes = reinterpret_cast<const uint8*>(&pos);
+            encoded.insert(encoded.end(), bytes, bytes + sizeof(pos));
         }
     }
-    memcpy(singleQualLenBuf, singleQualLens, sizeof(uint32)*qualBins);
-
-    for(uint32 i=0; i<quaLen; i++) {
-        // this qual is not normal, and need special handling
-        if(qualMask[i] == false && qual[i] != mq) {
-            qualOut[qualBufLen] = qual[i];
-            qualBufLen++;
-            uint32 lePos = adaptToLittleEndian(i);
-            memcpy(qualOut + qualBufLen, &lePos, sizeof(uint32));
-            qualBufLen += sizeof(uint32);
-        }
-    }
-
-    delete qualBuf;
-    delete singleQualLens;
-    delete qualMask;
-    return qualBufLen;
+    delete[] normal;
+    delete[] binValues;
 }
 
 uint32 RfqCodec::encodeQualRunLenCoding(char* seq, uint8* qual, char* seqEncoded, char* qualEncoded, uint32 seqLen, uint32 quaLen) {
@@ -1057,8 +1023,8 @@ void RfqCodec::decodeQualByCol(RfqChunk* chunk, string& seq, string& qual, uint3
             qual[pos] = q;
     }
 
-    delete qualBuf;
-    delete singleQualLens;
+    delete[] qualBuf;
+    delete[] singleQualLens;
 }
 
 vector<Read*> RfqCodec::decodeChunk(RfqChunk* chunk) {
