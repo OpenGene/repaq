@@ -472,6 +472,7 @@ bool Repaq::completeCheckAndOutput(RfqChunk* chunk, RfqCodec& codec4check, RfqHe
     for(int r=0; r<reads4check.size(); r++)
         delete reads4check[r];
     reads4check.clear();
+    if (!identical) error_exit("RFQ chunk failed the requested integrity check");
     return identical;
 }
 
@@ -526,6 +527,7 @@ bool Repaq::completeCheckAndOutput(RfqChunk* chunk, RfqCodec& codec4check, RfqHe
     for(int r=0; r<reads4check.size(); r++)
         delete reads4check[r];
     reads4check.clear();
+    if (!identical) error_exit("RFQ chunk failed the requested integrity check");
     return identical;
 }
 
@@ -548,19 +550,22 @@ static bool allNamesMatch(const string& path, NameLayout layout) {
     return true;
 }
 
-// RFQ chooses one name layout for the entire file. makeHeader has already
-// checked the buffered reads. For larger files, verify the layout before it is
-// written. Streams cannot be read twice, so store their read names literally.
-static void selectNameLayout(RfqHeader* header, const Options& options) {
+// RFQ records one layout for the entire archive. A staged file can be
+// restarted if the codec rejects a later name. A stream must decide up front.
+static void selectNameLayout(RfqHeader* header, const Options& options, bool allBuffered = false) {
     const NameLayout layout = header->nameLayout();
     if (layout == NameLayout::Literal)
         return;
-    const bool hasMateFile = !options.interleavedInput && !options.in2.empty();
-    if (!options.inputFromSTDIN && canRescanFastq(options.in1) &&
-            (!hasMateFile || canRescanFastq(options.in2))) {
-        if (allNamesMatch(options.in1, layout) &&
-                (!hasMateFile || allNamesMatch(options.in2, layout)))
+    if (options.nameLayoutPolicy != NameLayoutPolicy::ForceLiteral) {
+        if (allBuffered)
             return;
+        const bool hasMate = !options.interleavedInput && !options.in2.empty();
+        if (!options.inputFromSTDIN && canRescanFastq(options.in1) &&
+                (!hasMate || canRescanFastq(options.in2))) {
+            if (options.nameLayoutPolicy == NameLayoutPolicy::DuringEncoding ||
+                    (allNamesMatch(options.in1, layout) && (!hasMate || allNamesMatch(options.in2, layout))))
+                return;
+        }
     }
 
     header->setNameLayout(NameLayout::Literal);
@@ -634,6 +639,7 @@ void Repaq::compress(){
     if(reads.size() > 0) {
         if(header == NULL) {
             header = codec.makeHeader(reads);
+            selectNameLayout(header, *mOptions, true);
             header->write(ossHeader);
             out<<ossHeader.str();
             // for double check
@@ -668,6 +674,7 @@ void Repaq::compress(){
     }
     out.flush();
     out.close();
+    if (!out) error_exit("Cannot write RFQ output");
 
     if(header) {
         delete header;
@@ -755,6 +762,7 @@ void Repaq::compressPE(){
     if(reads.size() > 0) {
         if(header == NULL) {
             header = codec.makeHeader(reads);
+            selectNameLayout(header, *mOptions, true);
             header->write(ossHeader);
             out<<ossHeader.str();
             // for double check
@@ -799,6 +807,7 @@ void Repaq::compressPE(){
     }
     out.flush();
     out.close();
+    if (!out) error_exit("Cannot write RFQ output");
 
     if(header) {
         delete header;

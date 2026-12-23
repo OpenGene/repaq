@@ -140,12 +140,16 @@ and XZ-compressed RFQ. The decoder reads the layout from the archive.
 | MGI compact coordinates | `L1C002R00300000042/1` | RFQ v3, template ID 2 |
 | Other or mixed layouts | Names retained as text | RFQ v2 literal fields |
 
-For regular files, repaq checks that all buffered names in both mates match
-the candidate layout. If the input spans multiple chunks, it verifies the
-candidate against the files before writing the archive header. Files with a
-late mismatch use literal names throughout. Multi-chunk input from stdin or
-a pipe also uses literal names. A fully buffered single chunk can be classified
-directly.
+When reading regular FASTQ files and writing an archive file, repaq chooses a
+layout from the first chunk and checks both mates as it encodes. Matching
+files are read once. If a later name does not fit, repaq discards the partial
+archive and reads the inputs again, storing all names literally. It replaces
+the destination only after encoding (and XZ compression, if used) succeeds.
+
+When writing to stdout or a pipe, repaq checks a candidate layout against
+regular input files before emitting a multi-chunk archive. Multi-chunk input
+from stdin or a pipe uses literal names. A fully buffered single chunk can be
+classified directly.
 
 The RFQ v3 header adds a one-byte template ID immediately after the algorithm
 version, inside the XZ stream when present. All records in the archive use that
