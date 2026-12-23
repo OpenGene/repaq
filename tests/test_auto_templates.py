@@ -23,7 +23,7 @@ def name(kind, index, mate):
 
 
 class AutoTemplates(unittest.TestCase):
-    def check_archive(self, layout, expected, count=12, gzip_input=False, xz=False):
+    def check_archive(self, layout, expected, count=12, gzip_input=False, xz=False, expect_restart=False):
         with TemporaryDirectory() as d:
             cwd = Path(d)
             originals = []
@@ -36,9 +36,10 @@ class AutoTemplates(unittest.TestCase):
                 (cwd/fn).write_bytes(gzip.compress(text) if gzip_input else text)
                 inputs.extend(("-i" if mate == 1 else "-I", fn))
             def run(*args):
-                subprocess.run([BIN, *args], cwd=cwd, capture_output=True, check=True, timeout=45)
+                return subprocess.run([BIN, *args], cwd=cwd, capture_output=True, check=True, timeout=45)
             archive = "saved.rfq.xz" if xz else "saved.rfq"
-            run("-c", "-k", "100", *inputs, "-o", archive)
+            encoded = run("-c", "-k", "100", *inputs, "-o", archive)
+            self.assertEqual(encoded.stderr.count(b"Restarting archive"), int(expect_restart))
             data = (cwd/archive).read_bytes()
             rfq = lzma.decompress(data) if xz else data
             self.assertEqual(rfq[:3], b"RFQ")
@@ -77,11 +78,30 @@ class AutoTemplates(unittest.TestCase):
                 self.check_archive(lambda i, m: kind, (3, ident), count=650)
 
     def test_late_mixed_mate(self):
-        self.check_archive(lambda i, m: "ae01" if i == 620 and m == 2 else "mgi",
-                           (2, False), count=650, gzip_input=True)
+        for xz in (False, True):
+            with self.subTest(xz=xz):
+                self.check_archive(lambda i, m: "ae01" if i == 620 and m == 2 else "mgi",
+                                   (2, False), count=650, gzip_input=True, xz=xz, expect_restart=True)
 
     def test_mates_must_agree(self):
         self.check_archive(lambda i, m: "illumina" if m == 1 else "ae01", (2, False))
+
+    def test_failed_literal_restart_preserves_archive(self):
+        with TemporaryDirectory() as d:
+            cwd = Path(d)
+            # A late name requires literal encoding but exceeds its 510-byte limit.
+            with (cwd/"input.fq").open("w") as stream:
+                for i in range(1200):
+                    header = name("illumina", i, 1) if i < 1150 else "@" + "a" * 510
+                    stream.write(header + "\n" + "ACGT" * 25 + "\n+\n" + "IHFJ" * 25 + "\n")
+            archive = cwd/"prior.rfq.xz"
+            archive.write_bytes(b"prior archive")
+            r = subprocess.run([BIN, "-c", "-k", "100", "-i", "input.fq", "-o", archive],
+                               cwd=cwd, capture_output=True, timeout=15)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(r.stderr.count(b"Restarting archive"), 1)
+            self.assertEqual(archive.read_bytes(), b"prior archive")
+            self.assertFalse(list(cwd.glob(".repaq-*")))
 
     def test_failed_xz_encode_preserves_existing_archive(self):
         with TemporaryDirectory() as d:
@@ -92,6 +112,7 @@ class AutoTemplates(unittest.TestCase):
             r = subprocess.run([BIN, "-c", "-i", "bad.fq", "-o", archive],
                                cwd=cwd, capture_output=True, timeout=10)
             self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn(b"Restarting archive", r.stderr)
             self.assertEqual(archive.read_bytes(), b"previous archive")
             self.assertFalse(list(cwd.glob(".repaq-*")))
 

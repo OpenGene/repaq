@@ -14,13 +14,14 @@
 
 // Wait for both programs: successful xz output alone does not prove the
 // encoder completed, and a successful decode cannot validate the xz trailer.
-static bool succeeded(pid_t child) {
+static int childExitCode(pid_t child) {
+    if (child < 0) return -1;
     int status;
     pid_t waited;
     do {
         waited = waitpid(child, &status, 0);
     } while (waited < 0 && errno == EINTR);
-    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return waited == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
 static void redirectOrExit(int from, int to) {
@@ -30,7 +31,7 @@ static void redirectOrExit(int from, int to) {
     }
 }
 
-static int runWithXz(Options opt, int threads, int compression) {
+static int runWithXz(Options opt, int threads, int compression, int output = -1) {
     const bool encode = opt.mode == REPAQ_COMPRESS;
     vector<string> args = {"xz", "-c"};
     if (encode) {
@@ -54,37 +55,10 @@ static int runWithXz(Options opt, int threads, int compression) {
     argv.push_back(NULL);
 
     int stream[2];
-    if (pipe(stream) == -1) error_exit("Cannot create the xz pipe");
-    const string destination = opt.out1;
-    string temporary;
-    int output = -1;
-    if (encode) {
-        // Publish only after both children succeed. mkstemp uses the output
-        // directory so that promotion is a single filesystem rename.
-        struct stat info;
-        const bool exists = lstat(destination.c_str(), &info) == 0;
-        if (!exists && errno != ENOENT) error_exit("Cannot inspect archive " + destination);
-        if (exists && !S_ISREG(info.st_mode)) {
-            // Opening a named pipe or a symbolic link preserves its target.
-            output = open(destination.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        } else {
-            const size_t slash = destination.find_last_of('/');
-            temporary = destination.substr(0, slash == string::npos ? 0 : slash + 1) + ".repaq-XXXXXX";
-            output = mkstemp(&temporary[0]);
-            if (output >= 0) {
-                const mode_t mask = umask(0);
-                umask(mask);
-                const mode_t mode = exists ? info.st_mode & 0777 : 0666 & ~mask;
-                if (fchmod(output, mode) < 0) {
-                    close(output);
-                    unlink(temporary.c_str());
-                    error_exit("Cannot set archive permissions for " + destination);
-                }
-            }
-        }
-        if (output < 0) error_exit("Cannot open archive output for " + destination);
+    if (pipe(stream) == -1) {
+        perror("pipe");
+        return 1;
     }
-
     pid_t xz = fork();
     if (xz == 0) {
         if (encode) {
@@ -100,11 +74,10 @@ static int runWithXz(Options opt, int threads, int compression) {
         perror("xz");
         _exit(127);
     }
-    if (output >= 0) close(output);
-
     pid_t codec = xz < 0 ? -1 : fork();
     if (codec == 0) {
         if (encode) {
+            close(output);
             redirectOrExit(stream[1], STDOUT_FILENO);
             opt.outputToSTDOUT = true;
             opt.out1 = "/dev/stdout";
@@ -132,13 +105,70 @@ static int runWithXz(Options opt, int threads, int compression) {
     }
     close(stream[0]);
     close(stream[1]);
-    const bool codecOk = codec > 0 && succeeded(codec);
-    const bool xzOk = xz > 0 && succeeded(xz);
-    if (!codecOk || !xzOk) {
-        if (!temporary.empty()) unlink(temporary.c_str());
-        error_exit(codecOk ? "xz failed" : "repaq failed while processing the xz stream");
+    const int codecStatus = childExitCode(codec);
+    if (childExitCode(xz) != 0) {
+        cerr << "xz failed" << endl;
+        return 1;
     }
-    if (!temporary.empty() && rename(temporary.c_str(), destination.c_str()) == -1) {
+    return codecStatus;
+}
+
+static int writeArchive(Options opt, int threads, int compression, int output, bool useXz) {
+    if (useXz) return runWithXz(opt, threads, compression, output);
+    pid_t codec = fork();
+    if (codec == 0) {
+        redirectOrExit(output, STDOUT_FILENO);
+        close(output);
+        opt.out1 = "/dev/stdout";
+        Repaq(&opt).run();
+        _exit(0);
+    }
+    return childExitCode(codec);
+}
+
+static int compressArchive(Options opt, int threads, int compression) {
+    const bool useXz = ends_with(opt.out1, ".xz");
+    const string destination = opt.out1;
+    struct stat info;
+    const bool exists = lstat(destination.c_str(), &info) == 0;
+    if (!exists && errno != ENOENT) error_exit("Cannot inspect archive " + destination);
+    if (exists && !S_ISREG(info.st_mode)) {
+        // Preserve the target of a symlink, pipe or device. Its output cannot be rolled back.
+        if (!useXz) {
+            Repaq(&opt).run();
+            return 0;
+        }
+        int output = open(destination.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (output < 0) error_exit("Cannot open archive output for " + destination);
+        int status = runWithXz(opt, threads, compression, output);
+        close(output);
+        return status == 0 ? 0 : 1;
+    }
+    const size_t slash = destination.find_last_of('/');
+    string temporary = destination.substr(0, slash == string::npos ? 0 : slash + 1) + ".repaq-XXXXXX";
+    int output = mkstemp(&temporary[0]);
+    if (output < 0) error_exit("Cannot open archive output for " + destination);
+    const mode_t mask = umask(0);
+    umask(mask);
+    const mode_t mode = exists ? info.st_mode & 0777 : 0666 & ~mask;
+    opt.nameLayoutPolicy = NameLayoutPolicy::DuringEncoding;
+    int status = writeArchive(opt, threads, compression, output, useXz);
+    if (status == NAME_LAYOUT_MISMATCH) {
+        cerr << "Restarting archive with literal read names" << endl;
+        if (ftruncate(output, 0) != 0 || lseek(output, 0, SEEK_SET) < 0) {
+            status = 1;
+        } else {
+            opt.nameLayoutPolicy = NameLayoutPolicy::ForceLiteral;
+            status = writeArchive(opt, threads, compression, output, useXz);
+        }
+    }
+    if (status == 0 && fchmod(output, mode) < 0) status = 1;
+    if (close(output) < 0) status = 1;
+    if (status != 0) {
+        unlink(temporary.c_str());
+        error_exit("Cannot complete archive " + destination);
+    }
+    if (rename(temporary.c_str(), destination.c_str()) == -1) {
         unlink(temporary.c_str());
         error_exit("Cannot publish archive " + destination);
     }
@@ -255,8 +285,10 @@ int main(int argc, char* argv[]){
             error_exit("STDOUT cannot be written when the output is a .xz file");
     }
 
-    if ((opt.mode == REPAQ_COMPRESS && ends_with(opt.out1, ".xz")) ||
-        (opt.mode == REPAQ_DECOMPRESS && ends_with(opt.in1, ".xz")) ||
+    if (opt.mode == REPAQ_COMPRESS && !opt.outputToSTDOUT)
+        return compressArchive(opt, threadNum, compression);
+
+    if ((opt.mode == REPAQ_DECOMPRESS && ends_with(opt.in1, ".xz")) ||
         (opt.mode == REPAQ_COMPARE && ends_with(opt.rfqCompare, ".xz")))
         return runWithXz(opt, threadNum, compression);
 

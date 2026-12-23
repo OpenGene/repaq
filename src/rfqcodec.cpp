@@ -10,8 +10,10 @@
 static FastqMeta nameForHeader(const string& name, RfqHeader* header) {
     if (header->nameLayout() != NameLayout::Literal) {
         FastqMeta meta;
-        if (!parseNameLayout(header->nameLayout(), name, meta))
-            error_exit("Read name does not match the template recorded in the RFQ header");
+        if (!parseNameLayout(header->nameLayout(), name, meta)) {
+            cerr << "Read name does not match the template recorded in the RFQ header" << endl;
+            exit(NAME_LAYOUT_MISMATCH);
+        }
         return meta;
     }
 

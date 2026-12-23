@@ -5,6 +5,9 @@
 #define ALGORITHM_VER 2
 #define TEMPLATE_ALGORITHM_VER 3
 
+// Reserved codec exit status consumed by the archive writer.
+const int NAME_LAYOUT_MISMATCH = 42;
+
 #define _DEBUG false
 
 typedef long int64;

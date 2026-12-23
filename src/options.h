@@ -12,6 +12,8 @@ using namespace std;
 #define REPAQ_DECOMPRESS 1
 #define REPAQ_COMPARE 2
 
+enum class NameLayoutPolicy { Preflight, DuringEncoding, ForceLiteral };
+
 class Options{
 public:
     Options();
@@ -32,6 +34,8 @@ public:
     bool outputToSTDOUT;
     // the input R1 file is interleaved
     bool interleavedInput;
+
+    NameLayoutPolicy nameLayoutPolicy = NameLayoutPolicy::Preflight;
 
     // chunk
     int chunkSize;
