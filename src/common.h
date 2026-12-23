@@ -1,7 +1,7 @@
 #ifndef COMMON_H
 #define COMMON_H
 
-#define VERSION_NUM "0.5.1"
+#define VERSION_NUM "0.5.2"
 #define ALGORITHM_VER 2
 #define TEMPLATE_ALGORITHM_VER 3
 
